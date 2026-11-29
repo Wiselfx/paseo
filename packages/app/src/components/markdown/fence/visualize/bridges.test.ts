@@ -13,7 +13,6 @@ const mocks = vi.hoisted(() => ({
   dispatch: vi.fn(),
   submission: vi.fn(),
   resolveFormat: vi.fn(() => "inline" as const),
-  encodeImages: vi.fn(async () => undefined),
 }));
 
 vi.mock("@react-native-async-storage/async-storage", () => ({
@@ -35,10 +34,6 @@ vi.mock("@/composer/attachments/submit", () => ({
 
 vi.mock("@/composer/submission/writer", () => ({
   createMessageSubmissionWriter: (...args: unknown[]) => mocks.submission(...args),
-}));
-
-vi.mock("@/utils/encode-images", () => ({
-  encodeImages: mocks.encodeImages,
 }));
 
 vi.mock("@/stores/session-store", () => ({

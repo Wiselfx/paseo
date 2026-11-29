@@ -3,7 +3,6 @@ import { dispatchComposerAgentMessage } from "@/composer/actions";
 import { resolveComposerAttachmentSubmitFormat } from "@/composer/attachments/submit";
 import { createMessageSubmissionWriter } from "@/composer/submission/writer";
 import { useSessionStore } from "@/stores/session-store";
-import { encodeImages } from "@/utils/encode-images";
 
 /**
  * Viz bridges: the stage acts with the user's voice in the session that
@@ -53,7 +52,6 @@ export async function sendVizPrompt(
     text: trimmed,
     attachments: [],
     attachmentSubmitFormat: resolveComposerAttachmentSubmitFormat({ supportsForgeAttachments }),
-    encodeImages,
     submission: createMessageSubmissionWriter(serverId),
     activeTurnBehavior: "steer",
   });

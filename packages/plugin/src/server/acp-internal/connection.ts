@@ -40,8 +40,8 @@ import { standardToolCallDetail } from "./tool-call-detail.js";
 import {
   PROVIDER_PROTOCOL_VERSION,
   ProviderEventSchema,
-  ProviderInputSchema,
   negotiateProviderCapabilities,
+  parseProviderInput,
   requireProviderCapabilities,
   type ProviderCatalog,
   type ProviderCapability,
@@ -197,7 +197,7 @@ export async function createAcpProviderConnection(
     capabilities,
     async send(input) {
       if (closed) throw new Error("ACP provider connection is closed");
-      input = ProviderInputSchema.parse(input);
+      input = parseProviderInput(input);
       validateAdmission(input, { capabilities, sessions });
       if (input.type === "request.cancel") {
         cancellable.get(input.requestId)?.abort(new Error("Paseo canceled the request"));
@@ -2304,7 +2304,14 @@ class AcpRuntime {
     if (!active.deferred && wasOpenQualifying && !isOpen && this.toolKeepsTurnOpen(snapshot)) {
       active.crossedEndTurn = true;
     }
-    if (isOpenQualifying) active.replyState = "idle";
+    if (
+      isOpenQualifying ||
+      (!isOpen &&
+        this.toolKeepsTurnOpen(snapshot) &&
+        active.replyState === "settled_with_open_tools")
+    ) {
+      active.replyState = "idle";
+    }
     if (active.deferred) this.scheduleDeferredSettle();
   }
 

@@ -83,9 +83,7 @@ none` on tree rows, touch web only, coarse-pointer guard.
     translating the fork means translating this one file.
 16. `packages/app/src/components/markdown/fence/svg/`. The `svg` fence renders
     as a drawing (`SvgXml`) with a View source toggle; `segments.ts` splits it
-    out. The `visualize` fence is retired: `fence/visualize/` (stage, store,
-    bridges, document) and `panels/viz-panel.tsx` remain, unreferenced by the
-    renderer, until they are deleted.
+    out.
 17. `packages/app/src/components/markdown/fence/youtube/`. The player split:
     `urls.ts` (URL extraction and thumbnail, `urls.test.ts`), `mini.tsx`
     (`mini.test.tsx`, the inline poster), `player.tsx` / `player.web.tsx`

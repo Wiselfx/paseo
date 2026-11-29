@@ -47,9 +47,7 @@ export type WorkspaceTabTarget =
   | WorkspaceWorkingDiffTabTarget
   | PluginWorkspaceTabTarget
   | { kind: "setup"; workspaceId: string }
-  | { kind: "commit_diff"; sha: string }
-  // Fork: visualization tab target.
-  | { kind: "viz"; vizId: string };
+  | { kind: "commit_diff"; sha: string };
 
 export interface WorkspaceTab {
   tabId: string;

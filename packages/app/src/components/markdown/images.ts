@@ -16,7 +16,7 @@ import { hoistRawSvgToImages } from "@/utils/markdown-raw-svg";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AttachmentMetadata } from "@/attachments/types";
 import { resolveMarkdownPreviewImageSource } from "./image-source";
-import { prepareMarkdownSource } from "./source";
+import { prepareMarkdownSource, type MarkdownDestinations } from "./source";
 import { decodeMarkdownImage, getMarkdownImageStatus } from "./image-decoding";
 import { getImageSize } from "./image-size";
 
@@ -44,31 +44,37 @@ export function useMarkdownSource(
   links: {
     commandNames?: ReadonlySet<string>;
     forgeReferencePattern?: string;
-    external?: boolean;
+    destinations?: MarkdownDestinations;
   } = {},
+  /** Identity of this occurrence's image acquisitions. Defaults to one per call site. */
+  occurrence?: string,
 ) {
-  const occurrenceKey = useId();
-  const { commandNames, forgeReferencePattern, external } = links;
+  const ownOccurrence = useId();
+  const occurrenceKey = occurrence ?? ownOccurrence;
+  const { commandNames, forgeReferencePattern, destinations = "host" } = links;
+  const httpsOnly = destinations === "https";
+  const workspaceRoot = httpsOnly ? undefined : context.workspaceRoot;
   // Fork media: raw <svg> hoists to data-URI images, bare remote image
   // URLs become image markdown, bare local paths become images or file
-  // links — all before mdast prep so they ride stock pipelines. External
+  // links — all before mdast prep so they ride stock pipelines. https-only
   // Markdown skips them: it only gets its author's explicit https images.
   const prepared = useMemo(
     () =>
       prepareMarkdownSource(
-        external ? text : linkifyLocalPaths(hoistBareRemoteImages(hoistRawSvgToImages(text))),
-        context.workspaceRoot,
+        httpsOnly ? text : linkifyLocalPaths(hoistBareRemoteImages(hoistRawSvgToImages(text))),
+        workspaceRoot,
         {
           supportsSvg: isWeb,
           commandNames,
           forgeReferencePattern,
-          external,
+          destinations,
         },
       ),
-    [text, context.workspaceRoot, commandNames, forgeReferencePattern, external],
+    [text, workspaceRoot, commandNames, forgeReferencePattern, destinations],
   );
   const sources = [...new Set(prepared.images.map((image) => image.source))];
   const acquisitions = sources.map((source) => {
+    if (httpsOnly) return null;
     const resolved = resolveMarkdownPreviewImageSource({
       source,
       markdownPath: context.filePath ?? "",

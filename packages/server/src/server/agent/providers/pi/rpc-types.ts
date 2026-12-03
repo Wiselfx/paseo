@@ -6,12 +6,9 @@ export interface PiImageContent {
   mimeType: string;
 }
 export interface PiPromptAck {
-  agentInvoked?: boolean;
-}
-
-export interface PiPromptAck {
   requestId?: string;
   agentInvoked?: boolean;
+  handledByExtension?: true;
 }
 
 export interface PiTextContent {
@@ -261,6 +258,7 @@ export type PiRuntimeEvent =
   | {
       type: "process_exit";
       error: string;
+      stopTimedOut?: boolean;
     }
   | {
       type: string;

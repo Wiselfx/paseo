@@ -104,6 +104,17 @@ export function createMarkdownStyles(
       // Fork: radius 12 and a 1200px cap, both pinned by styles.fork.test.ts.
       image: { ...block, height: 320, maxHeight: 1200, resizeMode: "contain", borderRadius: 12 },
       thematicBreak: { ...block, color: theme.colors.border, height: 1 },
+      math: {
+        fontSize,
+        color: paragraph.color,
+        backgroundColor: "transparent",
+        padding: 8,
+        ...block,
+        textAlign: "center",
+      },
+      inlineMath: {
+        color: paragraph.color,
+      },
     },
   };
 }

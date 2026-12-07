@@ -6,6 +6,10 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+    # Metro bundles in worker threads that hit V8's default heap ceiling
+    # ("Reached heap limit" inside react-native-xcode.sh). The runner has the RAM.
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
     steps:
       - uses: actions/checkout@v4
 

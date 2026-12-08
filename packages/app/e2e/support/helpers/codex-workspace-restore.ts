@@ -8,7 +8,7 @@ import type { TestInfo } from "@playwright/test";
 import { test as base, expect, type Page } from "../fixtures";
 import { buildHostAgentDetailRoute } from "@/utils/host-routes";
 import { openSessions } from "./archive-tab";
-import { getE2EDaemonPort } from "./daemon-port";
+import { getE2EDaemonPort, getE2EMcpRequestInit } from "./daemon-port";
 import { assertComposerIdle } from "./rewind-flow";
 import { getServerId } from "./server-id";
 import { archiveWorkspaceFromSidebar, expectWorkspaceAbsentFromSidebar } from "./sidebar";
@@ -90,6 +90,7 @@ async function createCodexRestoreJourney(page: Page, client: SeedDaemonClient, i
       await mcp.connect(
         new StreamableHTTPClientTransport(
           new URL(`http://127.0.0.1:${getE2EDaemonPort()}/mcp/agents`),
+          { requestInit: getE2EMcpRequestInit() },
         ),
       );
       workspace = workspaceSchema.parse(
@@ -162,11 +163,11 @@ async function createCodexRestoreJourney(page: Page, client: SeedDaemonClient, i
       const row = page.getByTestId(`agent-row-${getServerId()}-${created().agentId}`);
       await expect(row).toContainText("Archived");
       await row.click();
-      await expect(page.getByText("Workspace archived", { exact: true })).toBeVisible();
+      await expect(page.getByTestId("workspace-archived-name")).toBeVisible();
     },
     async restoreWorkspace() {
-      await page.getByRole("button", { name: "Restore", exact: true }).click();
-      await expect(page.getByText("Workspace archived", { exact: true })).toHaveCount(0, {
+      await page.getByTestId("workspace-recovery-action").click();
+      await expect(page.getByTestId("workspace-archived-name")).toHaveCount(0, {
         timeout: 60_000,
       });
     },

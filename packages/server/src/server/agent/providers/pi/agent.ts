@@ -199,6 +199,7 @@ const PI_CAPABILITIES: AgentCapabilityFlags = {
   supportsSessionListing: true,
   supportsDynamicModes: true,
   supportsMcpServers: false,
+  supportsAppendSystemPrompt: true,
   supportsReasoningStream: true,
   supportsToolInvocations: true,
   supportsRewindConversation: true,
@@ -1290,7 +1291,12 @@ export class PiRpcAgentSession implements AgentSession {
     this.closeAfterHistory = options.closeAfterHistory ?? false;
     this.extensionTimeoutMs = options.extensionTimeoutMs ?? DEFAULT_PI_EXTENSION_RESULT_TIMEOUT_MS;
     this.logger = options.logger;
-    this.extensionHost = createPiExtensionHost(this.logger);
+    this.extensionHost = createPiExtensionHost(
+      this.logger,
+      undefined,
+      undefined,
+      this.mcpServerNames(),
+    );
     this.extensionHost.follow((event) => {
       if (!this.closeController.signal.aborted) this.emit(event);
     });
@@ -1513,6 +1519,10 @@ export class PiRpcAgentSession implements AgentSession {
     };
   }
 
+  private mcpServerNames(): string[] {
+    return Object.keys(this.config.mcpServers ?? {});
+  }
+
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
     try {
       await this.requestEntryCapture("history");
@@ -1527,7 +1537,7 @@ export class PiRpcAgentSession implements AgentSession {
         history.userEntries,
         { mapAssistantNotice: (message) => cacheNotices.get(message) },
         // At most eight 2 MiB child files per replay; later cards retain their summaries.
-        createPiExtensionHost(this.logger, undefined, 16 * 1024 * 1024),
+        createPiExtensionHost(this.logger, undefined, 16 * 1024 * 1024, this.mcpServerNames()),
         this.closeController.signal,
       );
       this.lastReply ??= replay.lastReply;
@@ -1738,6 +1748,9 @@ export class PiRpcAgentSession implements AgentSession {
       this.interruptingTurn
     )
       return false;
+    // The Pi process exit was observed: getState() would throw "process is closed" on every
+    // idle sweep and the dead runtime would never be collected.
+    if (this.runtimeExit !== null) return true;
     const state = await this.runtimeSession.getState();
     return !state.isStreaming && !state.isCompacting && state.pendingMessageCount === 0;
   }
@@ -2769,6 +2782,7 @@ export class PiRpcAgentSession implements AgentSession {
       type: "tool_call" as const,
       callId: toolCallId,
       name: mapping?.name ?? toolCall.toolName,
+      ...(mapping?.mcp ? { mcp: mapping.mcp } : {}),
       detail,
     };
     const item =

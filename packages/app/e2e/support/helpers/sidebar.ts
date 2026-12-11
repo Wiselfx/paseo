@@ -335,11 +335,16 @@ export async function closeMobileAgentSidebar(page: Page): Promise<void> {
 // The mobile sidebar panel animates via translateX. Waiting for its header to be fully visible
 // prevents a close click from targeting a button while the panel is still moving.
 export async function expectMobileAgentSidebarVisible(page: Page): Promise<void> {
-  await expect(page.getByTestId("sidebar-sessions")).toBeInViewport({ ratio: 1, timeout: 5_000 });
+  await expect(page.getByTestId("sidebar-search")).toBeInViewport({ ratio: 1, timeout: 5_000 });
 }
 
+/**
+ * Closed, not closing: the overlay hides once the panel has slid all the way out. A control near
+ * the panel's leading edge leaves the viewport early in the slide, while the panel still holds the
+ * screen's gestures.
+ */
 export async function expectMobileAgentSidebarHidden(page: Page): Promise<void> {
-  await expect(page.getByTestId("sidebar-sessions")).not.toBeInViewport({ timeout: 5_000 });
+  await expect(page.getByTestId("sidebar-search")).toBeHidden({ timeout: 5_000 });
 }
 
 /** Opens navigation without moving focus to the header, including over a fullscreen editor. */

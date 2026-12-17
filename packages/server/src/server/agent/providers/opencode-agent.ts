@@ -105,6 +105,10 @@ import {
   buildCommandResolutionDiagnosticRows,
   toDiagnosticErrorMessage,
 } from "./diagnostic-utils.js";
+import {
+  materializeProviderImage,
+  renderProviderImageOutputAsAssistantMarkdown,
+} from "./provider-image-output.js";
 import { runProviderTurn } from "./provider-runner.js";
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
 import { composeSystemPromptParts } from "../system-prompt.js";
@@ -502,6 +506,30 @@ function mapOpenCodeToolPart(
   }
   const mcp = readOpenCodeMcpTool(parsed.data.toolName, mcpServerNames);
   return mapOpencodeToolCall({ ...parsed.data, mcp });
+}
+
+function getCompletedToolWithAttachments(event: OpenCodeEvent) {
+  if (event.type !== "message.part.updated") return null;
+  const part = event.properties.part;
+  return part.type === "tool" &&
+    part.state?.status === "completed" &&
+    part.state.attachments?.length
+    ? part
+    : null;
+}
+
+async function renderOpenCodeToolImages(part: OpenCodePart): Promise<AgentTimelineItem[]> {
+  if (part.type !== "tool" || part.state?.status !== "completed") return [];
+  const images: AgentTimelineItem[] = [];
+  for (const [imageIndex, file] of (part.state.attachments ?? []).entries()) {
+    if (!file.url.startsWith("data:image/")) continue;
+    const item = await renderProviderImageOutputAsAssistantMarkdown(
+      { url: file.url, mimeType: file.mime },
+      { materialize: materializeProviderImage, toolCallId: part.callID, imageIndex },
+    );
+    if (item) images.push(item);
+  }
+  return images;
 }
 
 function toOpenCodeMcpConfig(config: McpServerConfig): OpenCodeMcpConfig {
@@ -1246,9 +1274,9 @@ async function readOpenCodeSessionMessagesFromSdk(
   return filterOpenCodeRevertedMessages(response.data, session.revert);
 }
 
-function buildOpenCodeSessionTimeline(
+async function buildOpenCodeSessionTimeline(
   messages: ReadonlyArray<OpenCodeSessionMessage>,
-): AgentTimelineItem[] {
+): Promise<AgentTimelineItem[]> {
   const timeline: AgentTimelineItem[] = [];
   let hideNextAssistantAfterCompaction = false;
 
@@ -1262,7 +1290,7 @@ function buildOpenCodeSessionTimeline(
       hideNextAssistantAfterCompaction = false;
     }
 
-    timeline.push(...buildOpenCodeReplayTimelineEvents(message).map((event) => event.item));
+    timeline.push(...(await buildOpenCodeReplayTimelineEvents(message)).map((event) => event.item));
 
     if (message.info.role === "user" && compactionPart) {
       timeline.push(
@@ -1327,10 +1355,10 @@ function readOpenCodeMessageModel(
   };
 }
 
-function buildOpenCodeReplayTimelineEvents(
+async function buildOpenCodeReplayTimelineEvents(
   message: OpenCodeSessionMessage,
   mcpServerNames: readonly string[] = [],
-): Extract<AgentStreamEvent, { type: "timeline" }>[] {
+): Promise<Extract<AgentStreamEvent, { type: "timeline" }>[]> {
   const { info, parts } = message;
   if (isOpenCodeCompactionSummaryMessage(info)) {
     return [];
@@ -1367,6 +1395,11 @@ function buildOpenCodeReplayTimelineEvents(
     });
     if (event) {
       events.push(event);
+      if (part.type === "tool") {
+        for (const item of await renderOpenCodeToolImages(part)) {
+          events.push(buildOpenCodeReplayTimelineEvent({ item, message: info, part }));
+        }
+      }
     }
   }
 
@@ -3503,6 +3536,7 @@ class OpenCodeAgentSession implements AgentSession {
   private childHydrationPromise: Promise<void> | null = null;
   private childHydrationCompleted = false;
   private readonly unrelatedSessionIds = new Set<string>();
+  private readonly emittedToolImageIds = new Set<string>();
   private selectedModelContextWindowMaxTokens: number | undefined;
   private releaseBridge: (() => void) | null;
   private ingress = Promise.resolve();
@@ -4373,7 +4407,7 @@ class OpenCodeAgentSession implements AgentSession {
         continue;
       }
       latestReplayedMessage = message;
-      for (const timelineEvent of buildOpenCodeReplayTimelineEvents(
+      for (const timelineEvent of await buildOpenCodeReplayTimelineEvents(
         message,
         this.mcpServerNames(),
       )) {
@@ -5007,7 +5041,7 @@ class OpenCodeAgentSession implements AgentSession {
 
     const messages = filterOpenCodeRevertedMessages(response.data, sessionResponse.data.revert);
     for (const message of messages) {
-      for (const event of buildOpenCodeReplayTimelineEvents(message, this.mcpServerNames())) {
+      for (const event of await buildOpenCodeReplayTimelineEvents(message, this.mcpServerNames())) {
         yield event;
       }
     }
@@ -5533,6 +5567,29 @@ class OpenCodeAgentSession implements AgentSession {
     });
   }
 
+  private async appendToolImages(
+    part: OpenCodePart,
+    translated: AgentStreamEvent[],
+  ): Promise<void> {
+    if (!translated.length) return;
+    for (const item of await renderOpenCodeToolImages(part)) {
+      // A replayed completed part (e.g. after a stream gap) must not show its screenshot twice.
+      if (item.type === "assistant_message" && item.messageId) {
+        if (this.emittedToolImageIds.has(item.messageId)) continue;
+        this.emittedToolImageIds.add(item.messageId);
+      }
+      translated.push(
+        part.sessionID === this.sessionId
+          ? { type: "timeline", provider: "opencode", item }
+          : {
+              type: "provider_subagent",
+              provider: "opencode",
+              event: { type: "timeline", id: part.sessionID, item },
+            },
+      );
+    }
+  }
+
   private async translateEvent(event: OpenCodeEvent): Promise<AgentStreamEvent[]> {
     const eventSessionId = getOpenCodeEventSessionId(event);
     const runtimeModelChanged = this.syncRuntimeModel(event, eventSessionId);
@@ -5559,6 +5616,10 @@ class OpenCodeAgentSession implements AgentSession {
         runtimeInfo: await this.getRuntimeInfo(),
       });
     this.appendProviderSubagentEvents(event, translated);
+    const part = getCompletedToolWithAttachments(event);
+    if (part) {
+      await this.appendToolImages(part, translated);
+    }
 
     const events: AgentStreamEvent[] = [];
     if (typeof this.accumulatedUsage.totalCostUsd === "number") {

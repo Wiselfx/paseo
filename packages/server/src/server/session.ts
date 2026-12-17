@@ -47,6 +47,7 @@ import {
 } from "./agent/background-work/index.js";
 import equal from "fast-deep-equal";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
+import { ensureDirectory } from "./ensure-directory.js";
 import { SessionDelivery, type OwnedSubscription } from "./session/owned-subscriptions/index.js";
 import {
   createAgentQueueBackend,
@@ -56,7 +57,7 @@ import {
 import { handleSyncRequest } from "./sync/index.js";
 import { legacyWireEpoch, readLegacyWireCursor } from "./session/legacy-rewind-epoch/index.js";
 import { v4 as uuidv4 } from "uuid";
-import { lstat, mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, rename, rm, stat } from "node:fs/promises";
 import { basename, join, resolve, sep } from "path";
 import { homedir } from "node:os";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
@@ -145,7 +146,11 @@ import {
 } from "../utils/managed-workspace.js";
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { applyRecordPatch } from "./record-patch.js";
-import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
+import type {
+  WorkspaceGitRuntimeSnapshot,
+  WorkspaceGitService,
+  WorkspaceGitSnapshotOptions,
+} from "./workspace-git-service.js";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import {
   CLIENT_SHUTDOWN_RPC_REASON,
@@ -285,6 +290,7 @@ import {
 } from "./workspace-archive/index.js";
 import { createArchiveHeads, listArchivedWorkspaces, type ArchiveHeads } from "./archive/index.js";
 import { renameCurrentBranch as renameCurrentBranchDefault } from "../utils/checkout-git.js";
+import { isValidCheckoutDirectoryName } from "../utils/checkout-directory-name.js";
 import {
   createGitMutationService,
   type GitMutationService,
@@ -305,6 +311,7 @@ import {
 import {
   createRealpathAwarePathMatcher,
   expandTilde,
+  isPathInsideRoot,
   isRealpathInsideRoot,
   normalizePathForIdentity,
 } from "../utils/path.js";
@@ -559,6 +566,7 @@ class SessionRequestError extends Error {
 
 export interface SessionFileSystem {
   isDirectory(path: string): Promise<boolean>;
+  ensureDirectory(path: string): Promise<void>;
 }
 
 const nodeSessionFileSystem: SessionFileSystem = {
@@ -566,6 +574,7 @@ const nodeSessionFileSystem: SessionFileSystem = {
     const stats = await stat(path).catch(() => null);
     return stats?.isDirectory() ?? false;
   },
+  ensureDirectory,
 };
 
 // Stub types for features under development (modules not yet available)
@@ -1008,6 +1017,7 @@ export class Session {
     }
   >();
   private unsubscribeTerminalWorkspaceContributionEvents: (() => void) | null = null;
+  private unsubscribeProjectConfigChanges: (() => void) | null = null;
   private readonly agentUpdates: AgentUpdatesService;
   private readonly workspaceUpdatesSubscriptions = new Map<
     string,
@@ -1328,6 +1338,7 @@ export class Session {
       projectConfigStore: this.projectConfigStore,
       emitWorkspaceUpdateForCwd: (cwd) => this.emitWorkspaceUpdateForCwd(cwd),
       emitStatusUpdate: (cwd, snapshot) => this.checkoutSession.emitStatusUpdate(cwd, snapshot),
+      onSnapshot: (cwd, snapshot) => this.workspaceObservation.onLiveSnapshot(cwd, snapshot),
       onBranchChanged,
       logger: this.sessionLogger,
     });
@@ -1382,6 +1393,27 @@ export class Session {
           return null;
         }
         return { workspaceId: stored.workspaceId, cwd: stored.cwd };
+      },
+      getRuntimeSnapshot: (cwd) => this.workspaceRuntimeStore.get(cwd),
+      isRuntimeSnapshotStale: (cwd) => this.workspaceRuntimeStore.isStale(cwd),
+      refreshWorkspaceSnapshot: (cwd, refreshOptions) => {
+        const snapshotOptions: WorkspaceGitSnapshotOptions = refreshOptions?.force
+          ? {
+              includeForge: true,
+              force: true,
+              afterInFlight: true,
+              priority: "background",
+              reason: "live-watch-exit-hydration",
+            }
+          : {
+              includeForge: true,
+              priority: "background",
+              reason: "ambient-hydration",
+            };
+        return this.workspaceGitService.getSnapshot(cwd, snapshotOptions);
+      },
+      onOneShotSnapshot: async (cwd) => {
+        await this.emitWorkspaceUpdateForCwd(cwd);
       },
     });
     this.scheduleSession = new ScheduleSession({
@@ -1503,10 +1535,12 @@ export class Session {
           this.unsubscribePluginChanges,
           this.unsubscribeUsageReports,
           this.unsubscribeTerminalWorkspaceContributionEvents,
+          this.unsubscribeProjectConfigChanges,
           this.providerCatalogSession.isObserving,
           this.hubExecutionController?.isObserving,
         ].filter(Boolean).length,
         "Git observations": this.workspaceObservation.getMetrics().subscriptionCount,
+        "Forge observations": this.workspaceObservation.getMetrics().forgeObservationCount,
         "Terminal directories": this.terminalController.getMetrics().directorySubscriptionCount,
         "Terminal output": this.terminalController.getMetrics().streamSubscriptionCount,
       }),
@@ -2130,6 +2164,52 @@ export class Session {
     };
   }
 
+  private getFocusedOrFallbackAgentSelectionForCwd(
+    cwd: string,
+    fallback?: {
+      provider?: string | null;
+      model?: string | null;
+      thinkingOptionId?: string | null;
+    },
+  ):
+    | {
+        provider?: string | null;
+        model?: string | null;
+        thinkingOptionId?: string | null;
+      }
+    | undefined {
+    const focused = this.getFocusedAgentSelectionForCwd(cwd);
+    if (focused) {
+      return focused;
+    }
+    if (!fallback?.provider) {
+      return undefined;
+    }
+    return {
+      provider: fallback.provider,
+      model: fallback.model ?? null,
+      thinkingOptionId: fallback.thinkingOptionId ?? null,
+    };
+  }
+
+  private getAgentSelectionFromSnapshot(
+    config: {
+      provider: string;
+      model?: string | null;
+      thinkingOptionId?: string | null;
+    },
+    runtimeInfo?: {
+      model?: string | null;
+      thinkingOptionId?: string | null;
+    },
+  ) {
+    return {
+      provider: config.provider,
+      model: runtimeInfo?.model ?? config.model ?? null,
+      thinkingOptionId: runtimeInfo?.thinkingOptionId ?? config.thinkingOptionId ?? null,
+    };
+  }
+
   private readStructuredGenerationDaemonConfig(): StructuredGenerationDaemonConfig {
     return {
       metadataGeneration: this.daemonConfigStore.get().metadataGeneration,
@@ -2255,38 +2335,59 @@ export class Session {
 
   private refreshWorkspaceProducers(observing: boolean): void {
     if (observing) {
-      this.unsubscribeProjectMutations ??=
-        this.projectRegistry.subscribeToMutations?.((mutation) =>
-          this.enqueueRegistryMutation(() => this.handleProjectMutation(mutation)),
-        ) ?? null;
-      this.unsubscribeWorkspaceMutations ??=
-        this.workspaceRegistry.subscribeToMutations?.((mutation) =>
-          this.enqueueRegistryMutation(() => this.handleWorkspaceMutation(mutation)),
-        ) ?? null;
-      this.unsubscribeBeforeWorkspacePublish ??=
-        this.workspaceRegistry.subscribeBeforePublish?.(() =>
-          this.agentUpdates.flushPendingUpdates(),
-        ) ?? null;
-      this.unsubscribeTerminalWorkspaceContributionEvents ??=
-        this.terminalManager?.subscribeTerminalWorkspaceContributionChanged((event) => {
-          this.workspaceObservation.scheduleReconcile();
-          void this.emitWorkspaceUpdateForTerminalContribution(event).catch((error) =>
-            this.sessionLogger.warn(
-              { err: error, terminalId: event.terminalId },
-              "Failed to emit workspace terminal contribution",
-            ),
-          );
-        }) ?? null;
+      this.subscribeWorkspaceProducers();
     } else {
-      this.unsubscribeProjectMutations?.();
-      this.unsubscribeProjectMutations = null;
-      this.unsubscribeWorkspaceMutations?.();
-      this.unsubscribeWorkspaceMutations = null;
-      this.unsubscribeBeforeWorkspacePublish?.();
-      this.unsubscribeBeforeWorkspacePublish = null;
-      this.unsubscribeTerminalWorkspaceContributionEvents?.();
-      this.unsubscribeTerminalWorkspaceContributionEvents = null;
+      this.unsubscribeWorkspaceProducers();
     }
+  }
+
+  private subscribeWorkspaceProducers(): void {
+    this.unsubscribeProjectMutations ??=
+      this.projectRegistry.subscribeToMutations?.((mutation) =>
+        this.enqueueRegistryMutation(() => this.handleProjectMutation(mutation)),
+      ) ?? null;
+    this.unsubscribeWorkspaceMutations ??=
+      this.workspaceRegistry.subscribeToMutations?.((mutation) =>
+        this.enqueueRegistryMutation(() => this.handleWorkspaceMutation(mutation)),
+      ) ?? null;
+    this.unsubscribeBeforeWorkspacePublish ??=
+      this.workspaceRegistry.subscribeBeforePublish?.(() =>
+        this.agentUpdates.flushPendingUpdates(),
+      ) ?? null;
+    this.unsubscribeTerminalWorkspaceContributionEvents ??=
+      this.terminalManager?.subscribeTerminalWorkspaceContributionChanged((event) => {
+        this.workspaceObservation.scheduleReconcile();
+        void this.emitWorkspaceUpdateForTerminalContribution(event).catch((error) =>
+          this.sessionLogger.warn(
+            { err: error, terminalId: event.terminalId },
+            "Failed to emit workspace terminal contribution",
+          ),
+        );
+      }) ?? null;
+    this.unsubscribeProjectConfigChanges ??= this.projectConfigStore.onChanged((repoRoot) => {
+      if (this.workspaceObservation.isObservingCwd(repoRoot)) {
+        return;
+      }
+      void this.emitWorkspaceUpdateForCwd(repoRoot).catch((error) =>
+        this.sessionLogger.warn(
+          { err: error, cwd: repoRoot },
+          "Failed to emit workspace update after shared paseo.json change",
+        ),
+      );
+    });
+  }
+
+  private unsubscribeWorkspaceProducers(): void {
+    this.unsubscribeProjectMutations?.();
+    this.unsubscribeProjectMutations = null;
+    this.unsubscribeWorkspaceMutations?.();
+    this.unsubscribeWorkspaceMutations = null;
+    this.unsubscribeBeforeWorkspacePublish?.();
+    this.unsubscribeBeforeWorkspacePublish = null;
+    this.unsubscribeTerminalWorkspaceContributionEvents?.();
+    this.unsubscribeTerminalWorkspaceContributionEvents = null;
+    this.unsubscribeProjectConfigChanges?.();
+    this.unsubscribeProjectConfigChanges = null;
   }
 
   private refreshCatalogProducers(legacy: boolean): void {
@@ -5774,6 +5875,7 @@ export class Session {
         cwd: config.cwd,
         target: worktree,
         firstAgentContext,
+        firstAgentSelection: config,
         ...(await this.workspaceBackgroundIntent(msg.background, msg.callerAgentId)),
       });
       createdWorktreeForCleanup = createdWorktree;
@@ -5834,7 +5936,12 @@ export class Session {
             cwd: resolvedIntent.config.cwd,
             firstAgentContext,
           },
-          { currentSelection: this.getFocusedAgentSelectionForCwd(resolvedIntent.config.cwd) },
+          {
+            currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
+              resolvedIntent.config.cwd,
+              this.getAgentSelectionFromSnapshot(liveSnapshot.config, liveSnapshot.runtimeInfo),
+            ),
+          },
         );
       }
       this.createAgentLifecycleDispatch.registerAutoArchiveIfRequested({
@@ -8848,7 +8955,8 @@ export class Session {
     if (this.pluginRuntime) {
       const { type, requestId, ...input } = request;
       const transformed = await this.pluginRuntime.before("workspace.create.before", input);
-      creationRequest = { ...transformed, type, requestId };
+      // Launch uses the caller's agent input, so naming must read the same selection.
+      creationRequest = { ...transformed, type, requestId, agent: request.agent };
     }
     if (creationRequest.firstAgentContext && request.agent?.images?.length) {
       // Attach derived naming data after the public workspace hook has validated its result.
@@ -8914,7 +9022,12 @@ export class Session {
           cwd: workspace.cwd,
           firstAgentContext,
         },
-        { currentSelection: this.getFocusedAgentSelectionForCwd(workspace.cwd) },
+        {
+          currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
+            workspace.cwd,
+            request.agent?.config,
+          ),
+        },
       );
     }
     return descriptor;
@@ -8978,7 +9091,12 @@ export class Session {
           cwd: workspace.cwd,
           firstAgentContext,
         },
-        { currentSelection: this.getFocusedAgentSelectionForCwd(workspace.cwd) },
+        {
+          currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
+            workspace.cwd,
+            request.agent?.config,
+          ),
+        },
       );
     }
     return descriptor;
@@ -9015,6 +9133,7 @@ export class Session {
       checkoutSource: source.checkoutSource,
       githubPrNumber: source.githubPrNumber,
       firstAgentContext: request.firstAgentContext,
+      firstAgentSelection: request.agent?.config,
       title: request.title,
       metadata: request.metadata,
       ...(await this.workspaceBackgroundIntent(request.background, request.callerAgentId)),
@@ -9344,11 +9463,11 @@ export class Session {
       normalizedRepo = repo.displayName;
       const targetParent = resolve(expandTilde(request.targetDirectory.trim()));
       checkoutPath = resolve(targetParent, repo.name);
-      if (!this.isPathWithinRoot(targetParent, checkoutPath)) {
+      if (!isPathInsideRoot(targetParent, checkoutPath)) {
         throw new Error("Resolved checkout path must stay inside the target directory");
       }
 
-      await mkdir(targetParent, { recursive: true });
+      await this.filesystem.ensureDirectory(targetParent);
       try {
         await lstat(checkoutPath);
         throw new Error(`Checkout path already exists: ${checkoutPath}`);
@@ -9619,7 +9738,10 @@ export class Session {
         warmWorkspaceGitData: (workspace) => this.warmWorkspaceGitDataForWorkspace(workspace),
         autoNameWorkspaceBranchForFirstAgent: (autoNameInput) =>
           this.workspaceAutoName.scheduleForWorktree(autoNameInput, {
-            currentSelection: this.getFocusedAgentSelectionForCwd(autoNameInput.workspace.cwd),
+            currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
+              autoNameInput.workspace.cwd,
+              autoNameInput.firstAgentSelection,
+            ),
           }),
         startWorkspaceSetup: (workspaceId, operation) =>
           this.workspaceSetupRuntime.start(workspaceId, operation),
@@ -11721,6 +11843,10 @@ export class Session {
       this.unsubscribeTerminalWorkspaceContributionEvents();
       this.unsubscribeTerminalWorkspaceContributionEvents = null;
     }
+    if (this.unsubscribeProjectConfigChanges) {
+      this.unsubscribeProjectConfigChanges();
+      this.unsubscribeProjectConfigChanges = null;
+    }
     this.providerCatalogSession.dispose();
 
     this.terminalController.dispose();
@@ -11750,7 +11876,9 @@ function normalizeCloneRepository(input: {
   if (remote) {
     const segments = remote.path.split("/").filter(Boolean);
     const name = segments.at(-1);
-    if (!name || !isValidGitHubRepoSegment(name)) {
+    // The remote can be any forge, so judge the last path segment as a checkout directory name:
+    // GitLab and Gitea mint names GitHub's character class would reject.
+    if (!name || !isValidCheckoutDirectoryName(name)) {
       throw new Error("Repository name contains invalid characters");
     }
     return { name, displayName: remote.path, cloneUrl: trimmed };

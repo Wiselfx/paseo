@@ -68,7 +68,7 @@ export function useMarkdownSource(
   } = {},
   /** Identity of this occurrence's image acquisitions. Defaults to context or one per call site. */
   occurrence?: string,
-  options?: { ephemeral?: boolean },
+  options?: { ephemeral?: boolean; streaming?: boolean },
 ) {
   const ownOccurrence = useId();
   const occurrenceContext = useMarkdownOccurrenceContext();
@@ -91,6 +91,7 @@ export function useMarkdownSource(
   // URLs become image markdown, bare local paths become images or file
   // links — all before mdast prep so they ride stock pipelines. https-only
   // Markdown skips them: it only gets its author's explicit https images.
+  const streaming = options?.streaming === true;
   const prepared = useMemo(
     () =>
       prepareMarkdownSource(
@@ -101,9 +102,11 @@ export function useMarkdownSource(
           commandNames,
           forgeReferencePattern,
           destinations,
+          // Every reveal of a live reply is new text; caching them would push out settled messages.
+          cache: !streaming,
         },
       ),
-    [text, workspaceRoot, commandNames, forgeReferencePattern, destinations],
+    [text, workspaceRoot, commandNames, forgeReferencePattern, destinations, streaming],
   );
   const sources = [...new Set(prepared.images.map((image) => image.source))];
   const acquisitions = sources.map((source) => {

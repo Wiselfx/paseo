@@ -44,6 +44,38 @@ describe.each(
     },
   ]),
 )("AgentTimeline over a $name backend", ({ create, createTimeline }) => {
+  it("checks delivery after a queued retirement and before committing the next row", async () => {
+    const timeline = createTimeline();
+    const scope = root("ordered");
+    await timeline.create(scope);
+    await append(timeline, scope.agentId, { type: "user_message", messageId: "u", text: "prompt" });
+    const intent = await timeline.beginRewind(scope, "u");
+    await timeline.recordRewindCut(scope, intent.id, { kind: "at_target" });
+    const steps: string[] = [];
+    const retirement = timeline.completeRewind(scope, intent.id, {
+      publish: () => {
+        steps.push("retire");
+      },
+    });
+    const write = timeline.ingest(
+      scope,
+      { item: { type: "notification", level: "info", message: "ready" } },
+      {
+        delivery: () => {
+          steps.push("check");
+          return () => {
+            steps.push("record");
+          };
+        },
+        publish: () => {
+          steps.push("publish");
+        },
+      },
+    );
+    await Promise.all([retirement, write]);
+    expect(steps).toEqual(["retire", "check", "record", "publish"]);
+  });
+
   it("lets a read observe writes called before it without awaiting them", async () => {
     const timeline = createTimeline();
     void timeline.create(root("a"), { epoch: "e" });
@@ -1163,6 +1195,40 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)(
 
       expect(completion).toMatchObject({ kind: "retired", retirement: { retireFromSeq: 3 } });
       expect(texts(await timeline.readRows(scope))).toEqual(["a", "A"]);
+    });
+
+    it("keeps all rows and the reply of a retained provider batch and judges it once", async () => {
+      const timeline = new AgentTimeline(createBackend());
+      await timeline.create(scope, {
+        entries: [
+          prompt("before", "t0"),
+          { ...prompt("a", "t1"), providerMessageId: "batch" },
+          { ...prompt("b", "t1"), providerMessageId: "batch" },
+          reply("AB", "t1"),
+          prompt("after", "t2"),
+          prompt("later", "t3"),
+        ],
+      });
+      const intent = await timeline.beginRewind(scope, "after");
+      const cut = { kind: "after", retainedMessageId: "batch" } as const;
+      expect(await timeline.judgeRewind(scope, intent.id, ["before", "batch"])).toEqual({
+        kind: "applied",
+        cut,
+      });
+      const partial = await timeline.judgeRewind(scope, intent.id, ["before", "batch", "after"]);
+      expect(partial.kind).toBe("unknown");
+      const intact = ["before", "batch", "after", "later"];
+      expect(await timeline.judgeRewind(scope, intent.id, intact)).toEqual({
+        kind: "unchanged",
+      });
+      await timeline.recordRewindCut(scope, intent.id, cut);
+      await timeline.completeRewind(scope, intent.id);
+      expect(texts(await timeline.readRows(scope))).toEqual(["before", "a", "b", "AB"]);
+      const inside = await timeline.beginRewind(scope, "b");
+      expect(await timeline.judgeRewind(scope, inside.id, ["before"])).toEqual({
+        kind: "applied",
+        cut: { kind: "after", retainedMessageId: "before" },
+      });
     });
 
     it("matches the retained boundary by the provider's message id", async () => {
